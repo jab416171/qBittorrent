@@ -1,6 +1,6 @@
 /*
  * Bittorrent Client using Qt and libtorrent.
- * Copyright (C) 2015-2025  Vladimir Golovnev <glassez@yandex.ru>
+ * Copyright (C) 2015-2024  Vladimir Golovnev <glassez@yandex.ru>
  * Copyright (C) 2006  Christophe Dumez <chris@qbittorrent.org>
  *
  * This program is free software; you can redistribute it and/or
@@ -30,10 +30,9 @@
 #include "sessionimpl.h"
 
 #include <algorithm>
-#include <concepts>
 #include <cstdint>
 #include <ctime>
-#include <ranges>
+#include <queue>
 #include <string>
 
 #ifdef Q_OS_WIN
@@ -62,7 +61,6 @@
 #include <QDeadlineTimer>
 #include <QDebug>
 #include <QDir>
-#include <QFuture>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -71,7 +69,6 @@
 #include <QMutexLocker>
 #include <QNetworkAddressEntry>
 #include <QNetworkInterface>
-#include <QPromise>
 #include <QRegularExpression>
 #include <QString>
 #include <QThread>
@@ -79,7 +76,6 @@
 #include <QUuid>
 
 #include "base/algorithm.h"
-#include "base/freediskspacechecker.h"
 #include "base/global.h"
 #include "base/logger.h"
 #include "base/net/downloadmanager.h"
@@ -119,7 +115,6 @@ using namespace BitTorrent;
 
 const Path CATEGORIES_FILE_NAME {u"categories.json"_s};
 const int MAX_PROCESSING_RESUMEDATA_COUNT = 50;
-const std::chrono::seconds FREEDISKSPACE_CHECK_TIMEOUT = 30s;
 
 namespace
 {
@@ -316,44 +311,6 @@ namespace
             break;
         }
     }
-
-#ifdef QBT_USES_LIBTORRENT2
-    template <typename T>
-    concept HasInfoHashMember = requires (T t) { { t.info_hashes } -> std::convertible_to<InfoHash>; };
-
-    template <typename T>
-    concept HasInfoHashMemberFn = requires (T t) { { t.info_hashes() } -> std::convertible_to<InfoHash>; };
-
-    template <HasInfoHashMember T>
-    InfoHash getInfoHash(const T &t) { return t.info_hashes; }
-
-    template <HasInfoHashMemberFn T>
-    InfoHash getInfoHash(const T &t) { return t.info_hashes(); }
-
-    InfoHash getInfoHash(const lt::add_torrent_params &addTorrentParams)
-    {
-        const bool hasMetadata = (addTorrentParams.ti && addTorrentParams.ti->is_valid());
-        return hasMetadata ? getInfoHash(*addTorrentParams.ti) : InfoHash(addTorrentParams.info_hashes);
-    }
- #else
-    template <typename T>
-    concept HasInfoHashMember = requires (T t) { { t.info_hash } -> std::convertible_to<InfoHash>; };
-
-    template <typename T>
-    concept HasInfoHashMemberFn = requires (T t) { { t.info_hash() } -> std::convertible_to<InfoHash>; };
-
-    template <HasInfoHashMember T>
-    InfoHash getInfoHash(const T &t) { return t.info_hash; }
-
-    template <HasInfoHashMemberFn T>
-    InfoHash getInfoHash(const T &t) { return t.info_hash(); }
-
-    InfoHash getInfoHash(const lt::add_torrent_params &addTorrentParams)
-    {
-        const bool hasMetadata = (addTorrentParams.ti && addTorrentParams.ti->is_valid());
-        return hasMetadata ? getInfoHash(*addTorrentParams.ti) : InfoHash(addTorrentParams.info_hash);
-    }
- #endif
 }
 
 struct BitTorrent::SessionImpl::ResumeSessionContext final : public QObject
@@ -406,7 +363,7 @@ QString Session::subcategoryName(const QString &category)
 {
     const int sepIndex = category.lastIndexOf(u'/');
     if (sepIndex >= 0)
-        return category.sliced(sepIndex + 1);
+        return category.mid(sepIndex + 1);
 
     return category;
 }
@@ -415,7 +372,7 @@ QString Session::parentCategoryName(const QString &category)
 {
     const int sepIndex = category.lastIndexOf(u'/');
     if (sepIndex >= 0)
-        return category.first(sepIndex);
+        return category.left(sepIndex);
 
     return {};
 }
@@ -426,7 +383,7 @@ QStringList Session::expandCategory(const QString &category)
     int index = 0;
     while ((index = category.indexOf(u'/', index)) >= 0)
     {
-        result << category.first(index);
+        result << category.left(index);
         ++index;
     }
     result << category;
@@ -501,7 +458,6 @@ SessionImpl::SessionImpl(QObject *parent)
     , m_isUTPRateLimited(BITTORRENT_SESSION_KEY(u"uTPRateLimited"_s), true)
     , m_utpMixedMode(BITTORRENT_SESSION_KEY(u"uTPMixedMode"_s), MixedModeAlgorithm::TCP
         , clampValue(MixedModeAlgorithm::TCP, MixedModeAlgorithm::Proportional))
-    , m_hostnameCacheTTL(BITTORRENT_SESSION_KEY(u"HostnameCacheTTL"_s), 1200)
     , m_IDNSupportEnabled(BITTORRENT_SESSION_KEY(u"IDNSupportEnabled"_s), false)
     , m_multiConnectionsPerIpEnabled(BITTORRENT_SESSION_KEY(u"MultiConnectionsPerIp"_s), false)
     , m_validateHTTPSTrackerCertificate(BITTORRENT_SESSION_KEY(u"ValidateHTTPSTrackerCertificate"_s), true)
@@ -586,8 +542,6 @@ SessionImpl::SessionImpl(QObject *parent)
     , m_ioThread {new QThread}
     , m_asyncWorker {new QThreadPool(this)}
     , m_recentErroredTorrentsTimer {new QTimer(this)}
-    , m_freeDiskSpaceChecker {new FreeDiskSpaceChecker(savePath())}
-    , m_freeDiskSpaceCheckingTimer {new QTimer(this)}
 {
     // It is required to perform async access to libtorrent sequentially
     m_asyncWorker->setMaxThreadCount(1);
@@ -648,21 +602,10 @@ SessionImpl::SessionImpl(QObject *parent)
         , &Net::ProxyConfigurationManager::proxyConfigurationChanged
         , this, &SessionImpl::configureDeferred);
 
-    m_freeDiskSpaceChecker->moveToThread(m_ioThread.get());
-    connect(m_ioThread.get(), &QThread::finished, m_freeDiskSpaceChecker, &QObject::deleteLater);
-    m_freeDiskSpaceCheckingTimer->setInterval(FREEDISKSPACE_CHECK_TIMEOUT);
-    m_freeDiskSpaceCheckingTimer->setSingleShot(true);
-    connect(m_freeDiskSpaceCheckingTimer, &QTimer::timeout, m_freeDiskSpaceChecker, &FreeDiskSpaceChecker::check);
-    connect(m_freeDiskSpaceChecker, &FreeDiskSpaceChecker::checked, this, [this](const qint64 value)
-    {
-        m_freeDiskSpace = value;
-        m_freeDiskSpaceCheckingTimer->start();
-        emit freeDiskSpaceChecked(m_freeDiskSpace);
-    });
-
     m_fileSearcher = new FileSearcher;
     m_fileSearcher->moveToThread(m_ioThread.get());
     connect(m_ioThread.get(), &QThread::finished, m_fileSearcher, &QObject::deleteLater);
+    connect(m_fileSearcher, &FileSearcher::searchFinished, this, &SessionImpl::fileSearchFinished);
 
     m_torrentContentRemover = new TorrentContentRemover;
     m_torrentContentRemover->moveToThread(m_ioThread.get());
@@ -671,8 +614,6 @@ SessionImpl::SessionImpl(QObject *parent)
 
     m_ioThread->setObjectName("SessionImpl m_ioThread");
     m_ioThread->start();
-
-    QMetaObject::invokeMethod(m_freeDiskSpaceChecker, &FreeDiskSpaceChecker::check);
 
     initMetrics();
     loadStatistics();
@@ -1463,13 +1404,15 @@ void SessionImpl::handleLoadedResumeData(ResumeSessionContext *context)
 
 void SessionImpl::processNextResumeData(ResumeSessionContext *context)
 {
-    auto [torrentID, loadResumeDataResult] = context->loadedResumeData.takeFirst();
+    const LoadedResumeData loadedResumeDataItem = context->loadedResumeData.takeFirst();
 
+    TorrentID torrentID = loadedResumeDataItem.torrentID;
 #ifdef QBT_USES_LIBTORRENT2
     if (context->skippedIDs.contains(torrentID))
         return;
 #endif
 
+    const nonstd::expected<LoadTorrentParams, QString> &loadResumeDataResult = loadedResumeDataItem.result;
     if (!loadResumeDataResult)
     {
         LogMsg(tr("Failed to resume torrent. Torrent: \"%1\". Reason: \"%2\"")
@@ -1477,11 +1420,13 @@ void SessionImpl::processNextResumeData(ResumeSessionContext *context)
         return;
     }
 
-    LoadTorrentParams resumeData = std::move(*loadResumeDataResult);
+    LoadTorrentParams resumeData = *loadResumeDataResult;
     bool needStore = false;
 
-    const InfoHash infoHash = getInfoHash(resumeData.ltAddTorrentParams);
 #ifdef QBT_USES_LIBTORRENT2
+    const InfoHash infoHash {(resumeData.ltAddTorrentParams.ti
+                ? resumeData.ltAddTorrentParams.ti->info_hashes()
+                : resumeData.ltAddTorrentParams.info_hashes)};
     const bool isHybrid = infoHash.isHybrid();
     const auto torrentIDv2 = TorrentID::fromInfoHash(infoHash);
     const auto torrentIDv1 = TorrentID::fromSHA1Hash(infoHash.v1());
@@ -1512,10 +1457,11 @@ void SessionImpl::processNextResumeData(ResumeSessionContext *context)
         {
             context->skippedIDs.insert(torrentID);
 
-            if (nonstd::expected<LoadTorrentParams, QString> loadPreferredResumeDataResult = context->startupStorage->load(torrentID))
+            const nonstd::expected<LoadTorrentParams, QString> loadPreferredResumeDataResult = context->startupStorage->load(torrentID);
+            if (loadPreferredResumeDataResult)
             {
                 std::shared_ptr<lt::torrent_info> ti = resumeData.ltAddTorrentParams.ti;
-                resumeData = std::move(*loadPreferredResumeDataResult);
+                resumeData = *loadPreferredResumeDataResult;
                 if (!resumeData.ltAddTorrentParams.ti)
                     resumeData.ltAddTorrentParams.ti = std::move(ti);
             }
@@ -1528,6 +1474,9 @@ void SessionImpl::processNextResumeData(ResumeSessionContext *context)
         return;
     }
 #else
+    const lt::sha1_hash infoHash = (resumeData.ltAddTorrentParams.ti
+                                      ? resumeData.ltAddTorrentParams.ti->info_hash()
+                                      : resumeData.ltAddTorrentParams.info_hash);
     if (torrentID != TorrentID::fromInfoHash(infoHash))
     {
         LogMsg(tr("Failed to resume torrent: inconsistent torrent ID is detected. Torrent: \"%1\"")
@@ -1552,7 +1501,7 @@ void SessionImpl::processNextResumeData(ResumeSessionContext *context)
     // == END UPGRADE CODE ==
 
     if (needStore)
-        m_resumeDataStorage->store(torrentID, resumeData);
+         m_resumeDataStorage->store(torrentID, resumeData);
 
     const QString category = resumeData.category;
     bool isCategoryRecovered = context->recoveredCategories.contains(category);
@@ -1617,23 +1566,16 @@ void SessionImpl::processNextResumeData(ResumeSessionContext *context)
 #endif
 
     qDebug() << "Starting up torrent" << torrentID.toString() << "...";
-    m_nativeSession->async_add_torrent(resumeData.ltAddTorrentParams);
-    m_addTorrentAlertHandlers.append([this, resumeData = std::move(resumeData)](const lt::add_torrent_alert *alert) mutable
+    m_loadingTorrents.insert(torrentID, resumeData);
+#ifdef QBT_USES_LIBTORRENT2
+    if (infoHash.isHybrid())
     {
-        if (alert->error)
-        {
-            const QString msg = QString::fromStdString(alert->message());
-            LogMsg(tr("Failed to load torrent. Reason: \"%1\"").arg(msg), Log::WARNING);
-        }
-        else
-        {
-            Torrent *torrent = createTorrent(alert->handle, std::move(resumeData));
-            m_loadedTorrents.append(torrent);
-
-            LogMsg(tr("Restored torrent. Torrent: \"%1\"").arg(torrent->name()));
-        }
-    });
-
+        // this allows to know the being added hybrid torrent by its v1 info hash
+        // without having yet another mapping table
+        m_hybridTorrentsByAltID.insert(torrentIDv1, nullptr);
+    }
+#endif
+    m_nativeSession->async_add_torrent(resumeData.ltAddTorrentParams);
     ++context->processingResumeDataCount;
 }
 
@@ -1649,7 +1591,7 @@ void SessionImpl::endStartup(ResumeSessionContext *context)
 
         if (context->currentStorageType == ResumeDataStorageType::Legacy)
         {
-            connect(context->startupStorage, &QObject::destroyed, this, [dbPath]
+            connect(context->startupStorage, &QObject::destroyed, [dbPath]
             {
                 Utils::Fs::removeFile(dbPath);
             });
@@ -1681,7 +1623,11 @@ void SessionImpl::endStartup(ResumeSessionContext *context)
         auto wakeupCheckTimer = new QTimer(this);
         connect(wakeupCheckTimer, &QTimer::timeout, this, [this]
         {
+#if (QT_VERSION >= QT_VERSION_CHECK(6, 6, 0))
             const bool hasSystemSlept = m_wakeupCheckTimestamp.durationElapsed() > 100s;
+#else
+            const bool hasSystemSlept = m_wakeupCheckTimestamp.elapsed() > std::chrono::milliseconds(100s).count();
+#endif
             if (hasSystemSlept)
             {
                 LogMsg(tr("System wake-up event detected. Re-announcing to all the trackers..."));
@@ -2111,8 +2057,6 @@ lt::settings_pack SessionImpl::loadLTSettings() const
         break;
     }
 
-    settingsPack.set_int(lt::settings_pack::resolver_cache_timeout, hostnameCacheTTL());
-
     settingsPack.set_bool(lt::settings_pack::allow_idna, isIDNSupportEnabled());
 
     settingsPack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, multiConnectionsPerIpEnabled());
@@ -2415,6 +2359,31 @@ void SessionImpl::processTorrentShareLimits(TorrentImpl *torrent)
     }
 }
 
+void SessionImpl::fileSearchFinished(const TorrentID &id, const Path &savePath, const PathList &fileNames)
+{
+    TorrentImpl *torrent = m_torrents.value(id);
+    if (torrent)
+    {
+        torrent->fileSearchFinished(savePath, fileNames);
+        return;
+    }
+
+    const auto loadingTorrentsIter = m_loadingTorrents.find(id);
+    if (loadingTorrentsIter != m_loadingTorrents.end())
+    {
+        LoadTorrentParams &params = loadingTorrentsIter.value();
+        lt::add_torrent_params &p = params.ltAddTorrentParams;
+
+        p.save_path = savePath.toString().toStdString();
+        const TorrentInfo torrentInfo {*p.ti};
+        const auto nativeIndexes = torrentInfo.nativeIndexes();
+        for (int i = 0; i < fileNames.size(); ++i)
+            p.renamed_files[nativeIndexes[i]] = fileNames[i].toString().toStdString();
+
+        m_nativeSession->async_add_torrent(p);
+    }
+}
+
 void SessionImpl::torrentContentRemovingFinished(const QString &torrentName, const QString &errorMessage)
 {
     if (errorMessage.isEmpty())
@@ -2436,7 +2405,7 @@ Torrent *SessionImpl::getTorrent(const TorrentID &id) const
 Torrent *SessionImpl::findTorrent(const InfoHash &infoHash) const
 {
     const auto id = TorrentID::fromInfoHash(infoHash);
-    if (Torrent *torrent = m_torrents.value(id))
+    if (Torrent *torrent = m_torrents.value(id); torrent)
         return torrent;
 
     if (!infoHash.isHybrid())
@@ -2495,12 +2464,12 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
         m_removingTorrents[torrentID] = {torrentName, torrent->actualStorageLocation(), {}, deleteOption};
 
         const lt::torrent_handle nativeHandle {torrent->nativeHandle()};
-        const auto iter = std::find_if(m_moveStorageQueue.cbegin(), m_moveStorageQueue.cend()
+        const auto iter = std::find_if(m_moveStorageQueue.begin(), m_moveStorageQueue.end()
             , [&nativeHandle](const MoveStorageJob &job)
         {
             return job.torrentHandle == nativeHandle;
         });
-        if (iter != m_moveStorageQueue.cend())
+        if (iter != m_moveStorageQueue.end())
         {
             // We shouldn't actually remove torrent until existing "move storage jobs" are done
             torrentQueuePositionBottom(nativeHandle);
@@ -2520,12 +2489,12 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
         {
             // Delete "move storage job" for the deleted torrent
             // (note: we shouldn't delete active job)
-            const auto iter = std::find_if((m_moveStorageQueue.cbegin() + 1), m_moveStorageQueue.cend()
+            const auto iter = std::find_if((m_moveStorageQueue.begin() + 1), m_moveStorageQueue.end()
                 , [torrent](const MoveStorageJob &job)
             {
                 return job.torrentHandle == torrent->nativeHandle();
             });
-            if (iter != m_moveStorageQueue.cend())
+            if (iter != m_moveStorageQueue.end())
                 m_moveStorageQueue.erase(iter);
         }
 
@@ -2542,8 +2511,8 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
 
 bool SessionImpl::cancelDownloadMetadata(const TorrentID &id)
 {
-    const auto downloadedMetadataIter = m_downloadedMetadata.constFind(id);
-    if (downloadedMetadataIter == m_downloadedMetadata.cend())
+    const auto downloadedMetadataIter = m_downloadedMetadata.find(id);
+    if (downloadedMetadataIter == m_downloadedMetadata.end())
         return false;
 
     const lt::torrent_handle nativeHandle = downloadedMetadataIter.value();
@@ -2553,7 +2522,7 @@ bool SessionImpl::cancelDownloadMetadata(const TorrentID &id)
         return true;
 
 #ifdef QBT_USES_LIBTORRENT2
-    const InfoHash infoHash = getInfoHash(nativeHandle);
+    const InfoHash infoHash {nativeHandle.info_hashes()};
     if (infoHash.isHybrid())
     {
         // if magnet link was hybrid initially then it is indexed also by v1 info hash
@@ -2569,20 +2538,52 @@ bool SessionImpl::cancelDownloadMetadata(const TorrentID &id)
 
 void SessionImpl::increaseTorrentsQueuePos(const QList<TorrentID> &ids)
 {
+    using ElementType = std::pair<int, const TorrentImpl *>;
+    std::priority_queue<ElementType
+        , std::vector<ElementType>
+        , std::greater<ElementType>> torrentQueue;
+
+    // Sort torrents by queue position
+    for (const TorrentID &id : ids)
+    {
+        const TorrentImpl *torrent = m_torrents.value(id);
+        if (!torrent) continue;
+        if (const int position = torrent->queuePosition(); position >= 0)
+            torrentQueue.emplace(position, torrent);
+    }
+
     // Increase torrents queue position (starting with the one in the highest queue position)
-    for (TorrentImpl *torrent : asConst(getQueuedTorrentsByID(ids)))
+    while (!torrentQueue.empty())
+    {
+        const TorrentImpl *torrent = torrentQueue.top().second;
         torrentQueuePositionUp(torrent->nativeHandle());
+        torrentQueue.pop();
+    }
 
     m_torrentsQueueChanged = true;
 }
 
 void SessionImpl::decreaseTorrentsQueuePos(const QList<TorrentID> &ids)
 {
-    const QList<TorrentImpl *> queuedTorrents = getQueuedTorrentsByID(ids);
+    using ElementType = std::pair<int, const TorrentImpl *>;
+    std::priority_queue<ElementType> torrentQueue;
+
+    // Sort torrents by queue position
+    for (const TorrentID &id : ids)
+    {
+        const TorrentImpl *torrent = m_torrents.value(id);
+        if (!torrent) continue;
+        if (const int position = torrent->queuePosition(); position >= 0)
+            torrentQueue.emplace(position, torrent);
+    }
 
     // Decrease torrents queue position (starting with the one in the lowest queue position)
-    for (TorrentImpl *torrent : (queuedTorrents | std::views::reverse))
+    while (!torrentQueue.empty())
+    {
+        const TorrentImpl *torrent = torrentQueue.top().second;
         torrentQueuePositionDown(torrent->nativeHandle());
+        torrentQueue.pop();
+    }
 
     for (const lt::torrent_handle &torrentHandle : asConst(m_downloadedMetadata))
         torrentQueuePositionBottom(torrentHandle);
@@ -2592,20 +2593,52 @@ void SessionImpl::decreaseTorrentsQueuePos(const QList<TorrentID> &ids)
 
 void SessionImpl::topTorrentsQueuePos(const QList<TorrentID> &ids)
 {
-    const QList<TorrentImpl *> queuedTorrents = getQueuedTorrentsByID(ids);
+    using ElementType = std::pair<int, const TorrentImpl *>;
+    std::priority_queue<ElementType> torrentQueue;
+
+    // Sort torrents by queue position
+    for (const TorrentID &id : ids)
+    {
+        const TorrentImpl *torrent = m_torrents.value(id);
+        if (!torrent) continue;
+        if (const int position = torrent->queuePosition(); position >= 0)
+            torrentQueue.emplace(position, torrent);
+    }
 
     // Top torrents queue position (starting with the one in the lowest queue position)
-    for (TorrentImpl *torrent : (queuedTorrents | std::views::reverse))
+    while (!torrentQueue.empty())
+    {
+        const TorrentImpl *torrent = torrentQueue.top().second;
         torrentQueuePositionTop(torrent->nativeHandle());
+        torrentQueue.pop();
+    }
 
     m_torrentsQueueChanged = true;
 }
 
 void SessionImpl::bottomTorrentsQueuePos(const QList<TorrentID> &ids)
 {
+    using ElementType = std::pair<int, const TorrentImpl *>;
+    std::priority_queue<ElementType
+        , std::vector<ElementType>
+        , std::greater<ElementType>> torrentQueue;
+
+    // Sort torrents by queue position
+    for (const TorrentID &id : ids)
+    {
+        const TorrentImpl *torrent = m_torrents.value(id);
+        if (!torrent) continue;
+        if (const int position = torrent->queuePosition(); position >= 0)
+            torrentQueue.emplace(position, torrent);
+    }
+
     // Bottom torrents queue position (starting with the one in the highest queue position)
-    for (TorrentImpl *torrent : asConst(getQueuedTorrentsByID(ids)))
+    while (!torrentQueue.empty())
+    {
+        const TorrentImpl *torrent = torrentQueue.top().second;
         torrentQueuePositionBottom(torrent->nativeHandle());
+        torrentQueue.pop();
+    }
 
     for (const lt::torrent_handle &torrentHandle : asConst(m_downloadedMetadata))
         torrentQueuePositionBottom(torrentHandle);
@@ -2718,6 +2751,14 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
     // alternative ID can be useful to find existing torrent in case if hybrid torrent was added by v1 info hash
     const auto altID = (infoHash.isHybrid() ? TorrentID::fromSHA1Hash(infoHash.v1()) : TorrentID());
 
+    // We should not add the torrent if it is already
+    // processed or is pending to add to session
+    if (m_loadingTorrents.contains(id) || (infoHash.isHybrid() && m_loadingTorrents.contains(altID)))
+    {
+        emit addTorrentFailed(infoHash, {AddTorrentError::DuplicateTorrent, tr("Duplicate torrent")});
+        return false;
+    }
+
     if (Torrent *torrent = findTorrent(infoHash))
     {
         // a duplicate torrent is being added
@@ -2731,8 +2772,8 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
         if (!isMergeTrackersEnabled())
         {
             const QString message = tr("Merging of trackers is disabled");
-            LogMsg(tr("Detected an attempt to add a duplicate torrent. Existing torrent: \"%1\". Torrent infohash: %2. Result: %3")
-                    .arg(torrent->name(), torrent->infoHash().toString(), message));
+            LogMsg(tr("Detected an attempt to add a duplicate torrent. Existing torrent: %1. Result: %2")
+                    .arg(torrent->name(), message));
             emit addTorrentFailed(infoHash, {AddTorrentError::DuplicateTorrent, message});
             return false;
         }
@@ -2741,8 +2782,8 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
         if (isPrivate)
         {
             const QString message = tr("Trackers cannot be merged because it is a private torrent");
-            LogMsg(tr("Detected an attempt to add a duplicate torrent. Existing torrent: \"%1\". Torrent infohash: %2. Result: %3")
-                    .arg(torrent->name(), torrent->infoHash().toString(), message));
+            LogMsg(tr("Detected an attempt to add a duplicate torrent. Existing torrent: %1. Result: %2")
+                    .arg(torrent->name(), message));
             emit addTorrentFailed(infoHash, {AddTorrentError::DuplicateTorrent, message});
             return false;
         }
@@ -2752,8 +2793,8 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
         torrent->addUrlSeeds(source.urlSeeds());
 
         const QString message = tr("Trackers are merged from new source");
-        LogMsg(tr("Detected an attempt to add a duplicate torrent. Existing torrent: \"%1\". Torrent infohash: %2. Result: %3")
-                .arg(torrent->name(), torrent->infoHash().toString(), message));
+        LogMsg(tr("Detected an attempt to add a duplicate torrent. Existing torrent: %1. Result: %2")
+                .arg(torrent->name(), message));
         emit addTorrentFailed(infoHash, {AddTorrentError::DuplicateTorrent, message});
         return false;
     }
@@ -2770,11 +2811,10 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
     lt::add_torrent_params &p = loadTorrentParams.ltAddTorrentParams;
     p = source.ltAddTorrentParams();
 
+    bool isFindingIncompleteFiles = false;
+
     const bool useAutoTMM = loadTorrentParams.useAutoTMM;
     const Path actualSavePath = useAutoTMM ? categorySavePath(loadTorrentParams.category) : loadTorrentParams.savePath;
-
-    bool needFindIncompleteFiles = false;
-    PathList filePaths;
 
     if (hasMetadata)
     {
@@ -2790,7 +2830,7 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
 
         Q_ASSERT(addTorrentParams.filePaths.isEmpty() || (addTorrentParams.filePaths.size() == torrentInfo.filesCount()));
 
-        filePaths = addTorrentParams.filePaths;
+        PathList filePaths = addTorrentParams.filePaths;
         if (filePaths.isEmpty())
         {
             filePaths = torrentInfo.filePaths();
@@ -2835,7 +2875,18 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
         }
 
         if (!loadTorrentParams.hasFinishedStatus)
-            needFindIncompleteFiles = true;
+        {
+            const Path actualDownloadPath = useAutoTMM
+                    ? categoryDownloadPath(loadTorrentParams.category) : loadTorrentParams.downloadPath;
+            findIncompleteFiles(torrentInfo, actualSavePath, actualDownloadPath, filePaths);
+            isFindingIncompleteFiles = true;
+        }
+
+        if (!isFindingIncompleteFiles)
+        {
+            for (int index = 0; index < filePaths.size(); ++index)
+                p.renamed_files[nativeIndexes[index]] = filePaths.at(index).toString().toStdString();
+        }
 
         const int internalFilesCount = torrentInfo.nativeInfo()->files().num_files(); // including .pad files
         // Use qBittorrent default priority rather than libtorrent's (4)
@@ -2854,6 +2905,8 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
         if (loadTorrentParams.name.isEmpty() && !p.name.empty())
             loadTorrentParams.name = QString::fromStdString(p.name);
     }
+
+    p.save_path = actualSavePath.toString().toStdString();
 
     if (isAddTrackersEnabled() && !(hasMetadata && p.ti->priv()))
     {
@@ -2925,80 +2978,26 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &source, const AddTorr
     p.storage = customStorageConstructor;
 #endif
 
-    const auto resolveFileNames = [&, this]
-    {
-        if (!needFindIncompleteFiles)
-            return QtFuture::makeReadyValueFuture(FileSearchResult {.savePath = actualSavePath, .fileNames = filePaths});
-
-        const Path actualDownloadPath = loadTorrentParams.useAutoTMM
-                ? categoryDownloadPath(loadTorrentParams.category) : loadTorrentParams.downloadPath;
-        return findIncompleteFiles(actualSavePath, actualDownloadPath, filePaths);
-    };
-
-    resolveFileNames().then(this, [this, id, loadTorrentParams = std::move(loadTorrentParams)](const FileSearchResult &result) mutable
-    {
-        lt::add_torrent_params &p = loadTorrentParams.ltAddTorrentParams;
-
-        p.save_path = result.savePath.toString().toStdString();
-        if (p.ti)
-        {
-            const TorrentInfo torrentInfo {*p.ti};
-            const auto nativeIndexes = torrentInfo.nativeIndexes();
-            for (int i = 0; i < result.fileNames.size(); ++i)
-                p.renamed_files[nativeIndexes[i]] = result.fileNames[i].toString().toStdString();
-        }
-
+    m_loadingTorrents.insert(id, loadTorrentParams);
+    if (infoHash.isHybrid())
+        m_hybridTorrentsByAltID.insert(altID, nullptr);
+    if (!isFindingIncompleteFiles)
         m_nativeSession->async_add_torrent(p);
-        m_addTorrentAlertHandlers.append([this, loadTorrentParams = std::move(loadTorrentParams)](const lt::add_torrent_alert *alert) mutable
-        {
-            if (alert->error)
-            {
-                const QString msg = QString::fromStdString(alert->message());
-                LogMsg(tr("Failed to add torrent. Reason: \"%1\"").arg(msg), Log::WARNING);
-
-                const InfoHash infoHash = getInfoHash(alert->params);
-                const AddTorrentError::Kind errorKind = (alert->error == lt::errors::duplicate_torrent)
-                        ? AddTorrentError::DuplicateTorrent : AddTorrentError::Other;
-                emit addTorrentFailed(infoHash, {errorKind, msg});
-            }
-            else
-            {
-                if (loadTorrentParams.addToQueueTop)
-                    alert->handle.queue_position_top();
-
-                TorrentImpl *torrent = createTorrent(alert->handle, std::move(loadTorrentParams));
-                m_loadedTorrents.append(torrent);
-
-                torrent->requestResumeData(lt::torrent_handle::save_info_dict);
-
-                LogMsg(tr("Added new torrent. Torrent: \"%1\"").arg(torrent->name()));
-                emit torrentAdded(torrent);
-
-                // The following is useless for newly added magnet
-                if (torrent->hasMetadata())
-                {
-                    if (!torrentExportDirectory().isEmpty())
-                        exportTorrentFile(torrent, torrentExportDirectory());
-                }
-            }
-        });
-    });
 
     return true;
 }
 
-QFuture<FileSearchResult> SessionImpl::findIncompleteFiles(const Path &savePath, const Path &downloadPath, const PathList &filePaths) const
+void SessionImpl::findIncompleteFiles(const TorrentInfo &torrentInfo, const Path &savePath
+        , const Path &downloadPath, const PathList &filePaths) const
 {
-    QPromise<FileSearchResult> promise;
-    QFuture<FileSearchResult> future = promise.future();
-    promise.start();
-    QMetaObject::invokeMethod(m_fileSearcher, [=, this, promise = std::move(promise)]() mutable
-    {
-        m_fileSearcher->search(filePaths, savePath, downloadPath, isAppendExtensionEnabled(), promise);
-        promise.finish();
-    });
+    Q_ASSERT(filePaths.isEmpty() || (filePaths.size() == torrentInfo.filesCount()));
 
-    return future;
+    const auto searchId = TorrentID::fromInfoHash(torrentInfo.infoHash());
+    const PathList originalFileNames = (filePaths.isEmpty() ? torrentInfo.filePaths() : filePaths);
+    QMetaObject::invokeMethod(m_fileSearcher, [=, this]
+    {
+        m_fileSearcher->search(searchId, originalFileNames, savePath, downloadPath, isAppendExtensionEnabled());
+    });
 }
 
 void SessionImpl::enablePortMapping()
@@ -3136,33 +3135,6 @@ bool SessionImpl::downloadMetadata(const TorrentDescriptor &torrentDescr)
     // Adding torrent to libtorrent session
     m_nativeSession->async_add_torrent(p);
     m_downloadedMetadata.insert(id, {});
-    m_addTorrentAlertHandlers.append([this](const lt::add_torrent_alert *alert)
-    {
-        if (alert->error)
-        {
-            const QString msg = QString::fromStdString(alert->message());
-            LogMsg(tr("Failed to download torrent metadata. Reason: \"%1\"").arg(msg), Log::WARNING);
-
-            m_downloadedMetadata.remove(getInfoHash(alert->params).toTorrentID());
-        }
-        else
-        {
-            const InfoHash infoHash = getInfoHash(alert->handle);
-            const auto torrentID = TorrentID::fromInfoHash(infoHash);
-
-            if (const auto downloadedMetadataIter = m_downloadedMetadata.find(torrentID)
-                ; downloadedMetadataIter != m_downloadedMetadata.end())
-            {
-                downloadedMetadataIter.value() = alert->handle;
-                if (infoHash.isHybrid())
-                {
-                    // index hybrid magnet links by both v1 and v2 info hashes
-                    const auto altID = TorrentID::fromSHA1Hash(infoHash.v1());
-                    m_downloadedMetadata[altID] = alert->handle;
-                }
-            }
-        }
-    });
 
     return true;
 }
@@ -3237,7 +3209,7 @@ void SessionImpl::saveResumeData()
         fetchPendingAlerts(waitTime);
 
         bool hasWantedAlert = false;
-        for (lt::alert *alert : m_alerts)
+        for (const lt::alert *alert : m_alerts)
         {
             if (const int alertType = alert->type();
                 (alertType == lt::save_resume_data_alert::alert_type) || (alertType == lt::save_resume_data_failed_alert::alert_type)
@@ -3309,14 +3281,6 @@ void SessionImpl::setSavePath(const Path &path)
     m_savePath = newPath;
     for (TorrentImpl *const torrent : asConst(m_torrents))
         torrent->handleCategoryOptionsChanged();
-
-    m_freeDiskSpace = -1;
-    m_freeDiskSpaceCheckingTimer->stop();
-    QMetaObject::invokeMethod(m_freeDiskSpaceChecker, [checker = m_freeDiskSpaceChecker, pathToCheck = m_savePath]
-    {
-        checker->setPathToCheck(pathToCheck);
-        checker->check();
-    });
 }
 
 void SessionImpl::setDownloadPath(const Path &path)
@@ -5078,20 +5042,6 @@ void SessionImpl::setUtpMixedMode(const MixedModeAlgorithm mode)
     configureDeferred();
 }
 
-int SessionImpl::hostnameCacheTTL() const
-{
-    return m_hostnameCacheTTL;
-}
-
-void SessionImpl::setHostnameCacheTTL(const int value)
-{
-    if (value == hostnameCacheTTL())
-        return;
-
-    m_hostnameCacheTTL = value;
-    configureDeferred();
-}
-
 bool SessionImpl::isIDNSupportEnabled() const
 {
     return m_IDNSupportEnabled;
@@ -5181,11 +5131,6 @@ QString SessionImpl::lastExternalIPv6Address() const
     return m_lastExternalIPv6Address;
 }
 
-qint64 SessionImpl::freeDiskSpace() const
-{
-    return m_freeDiskSpace;
-}
-
 bool SessionImpl::isListening() const
 {
     return m_nativeSessionExtension->isSessionListening();
@@ -5211,6 +5156,8 @@ bool SessionImpl::isKnownTorrent(const InfoHash &infoHash) const
     // in case if hybrid torrent was added by v1 info hash
     const auto altID = (isHybrid ? TorrentID::fromSHA1Hash(infoHash.v1()) : TorrentID());
 
+    if (m_loadingTorrents.contains(id) || (isHybrid && m_loadingTorrents.contains(altID)))
+        return true;
     if (m_downloadedMetadata.contains(id) || (isHybrid && m_downloadedMetadata.contains(altID)))
         return true;
     return findTorrent(infoHash);
@@ -5336,11 +5283,11 @@ void SessionImpl::handleTorrentFinished(TorrentImpl *const torrent)
     m_pendingFinishedTorrents.append(torrent);
 }
 
-void SessionImpl::handleTorrentResumeDataReady(TorrentImpl *const torrent, LoadTorrentParams data)
+void SessionImpl::handleTorrentResumeDataReady(TorrentImpl *const torrent, const LoadTorrentParams &data)
 {
-    m_resumeDataStorage->store(torrent->id(), std::move(data));
-    const auto iter = m_changedTorrentIDs.constFind(torrent->id());
-    if (iter != m_changedTorrentIDs.cend())
+    m_resumeDataStorage->store(torrent->id(), data);
+    const auto iter = m_changedTorrentIDs.find(torrent->id());
+    if (iter != m_changedTorrentIDs.end())
     {
         m_resumeDataStorage->remove(iter.value());
         m_changedTorrentIDs.erase(iter);
@@ -5373,11 +5320,11 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
 
     const lt::torrent_handle torrentHandle = torrent->nativeHandle();
     const Path currentLocation = torrent->actualStorageLocation();
-    const bool torrentHasActiveJob = !m_moveStorageQueue.isEmpty() && (m_moveStorageQueue.constFirst().torrentHandle == torrentHandle);
+    const bool torrentHasActiveJob = !m_moveStorageQueue.isEmpty() && (m_moveStorageQueue.first().torrentHandle == torrentHandle);
 
     if (m_moveStorageQueue.size() > 1)
     {
-        auto iter = std::find_if((m_moveStorageQueue.cbegin() + 1), m_moveStorageQueue.cend()
+        auto iter = std::find_if((m_moveStorageQueue.begin() + 1), m_moveStorageQueue.end()
                 , [&torrentHandle](const MoveStorageJob &job)
         {
             return job.torrentHandle == torrentHandle;
@@ -5396,7 +5343,7 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
     {
         // if there is active job for this torrent prevent creating meaningless
         // job that will move torrent to the same location as current one
-        if (m_moveStorageQueue.constFirst().path == newPath)
+        if (m_moveStorageQueue.first().path == newPath)
         {
             LogMsg(tr("Failed to enqueue torrent move. Torrent: \"%1\". Source: \"%2\". Destination: \"%3\". Reason: torrent is currently moving to the destination")
                    .arg(torrent->name(), currentLocation.toString(), newPath.toString()));
@@ -5423,25 +5370,15 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
     return true;
 }
 
-lt::torrent_handle SessionImpl::reloadTorrent(const lt::torrent_handle &currentHandle, lt::add_torrent_params params)
-{
-    m_nativeSession->remove_torrent(currentHandle, lt::session::delete_partfile);
-
-    auto *const extensionData = new ExtensionData;
-    params.userdata = LTClientData(extensionData);
-#ifndef QBT_USES_LIBTORRENT2
-    params.storage = customStorageConstructor;
-#endif
-
-    // libtorrent will post an add_torrent_alert anyway, so we have to add an empty handler to ignore it.
-    m_addTorrentAlertHandlers.emplaceBack();
-    return m_nativeSession->add_torrent(std::move(params));
-}
-
 void SessionImpl::moveTorrentStorage(const MoveStorageJob &job) const
 {
-    const TorrentImpl *torrent = getTorrent(job.torrentHandle);
-    const QString torrentName = (torrent ? torrent->name() : getInfoHash(job.torrentHandle).toTorrentID().toString());
+#ifdef QBT_USES_LIBTORRENT2
+    const auto id = TorrentID::fromInfoHash(job.torrentHandle.info_hashes());
+#else
+    const auto id = TorrentID::fromInfoHash(job.torrentHandle.info_hash());
+#endif
+    const TorrentImpl *torrent = m_torrents.value(id);
+    const QString torrentName = (torrent ? torrent->name() : id.toString());
     LogMsg(tr("Start moving torrent. Torrent: \"%1\". Destination: \"%2\"").arg(torrentName, job.path.toString()));
 
     job.torrentHandle.move_storage(job.path.toString().toStdString(), toNative(job.mode));
@@ -5451,7 +5388,7 @@ void SessionImpl::handleMoveTorrentStorageJobFinished(const Path &newPath)
 {
     const MoveStorageJob finishedJob = m_moveStorageQueue.takeFirst();
     if (!m_moveStorageQueue.isEmpty())
-        moveTorrentStorage(m_moveStorageQueue.constFirst());
+        moveTorrentStorage(m_moveStorageQueue.first());
 
     const auto iter = std::find_if(m_moveStorageQueue.cbegin(), m_moveStorageQueue.cend()
             , [&finishedJob](const MoveStorageJob &job)
@@ -5461,7 +5398,7 @@ void SessionImpl::handleMoveTorrentStorageJobFinished(const Path &newPath)
 
     const bool torrentHasOutstandingJob = (iter != m_moveStorageQueue.cend());
 
-    TorrentImpl *torrent = getTorrent(finishedJob.torrentHandle);
+    TorrentImpl *torrent = m_torrents.value(finishedJob.torrentHandle.info_hash());
     if (torrent)
     {
         torrent->handleMoveStorageJobFinished(newPath, finishedJob.context, torrentHasOutstandingJob);
@@ -5469,9 +5406,8 @@ void SessionImpl::handleMoveTorrentStorageJobFinished(const Path &newPath)
     else if (!torrentHasOutstandingJob)
     {
         // Last job is completed for torrent that being removing, so actually remove it
-        const lt::torrent_handle nativeHandle = finishedJob.torrentHandle;
-        const TorrentID torrentID = getInfoHash(nativeHandle).toTorrentID();
-        const RemovingTorrentData &removingTorrentData = m_removingTorrents[torrentID];
+        const lt::torrent_handle nativeHandle {finishedJob.torrentHandle};
+        const RemovingTorrentData &removingTorrentData = m_removingTorrents[nativeHandle.info_hash()];
         if (removingTorrentData.removeOption == TorrentRemoveOption::KeepContent)
             m_nativeSession->remove_torrent(nativeHandle, lt::session::delete_partfile);
     }
@@ -5736,7 +5672,7 @@ void SessionImpl::readAlerts()
     if (!isRestored())
         m_loadedTorrents.reserve(MAX_PROCESSING_RESUMEDATA_COUNT);
 
-    for (lt::alert *a : m_alerts)
+    for (const lt::alert *a : m_alerts)
         handleAlert(a);
 
     if (m_receivedAddTorrentAlertsCount > 0)
@@ -5762,15 +5698,75 @@ void SessionImpl::handleAddTorrentAlert(const lt::add_torrent_alert *alert)
 {
     ++m_receivedAddTorrentAlertsCount;
 
-    Q_ASSERT(!m_addTorrentAlertHandlers.isEmpty());
-    if (m_addTorrentAlertHandlers.isEmpty()) [[unlikely]]
-        return;
+    if (alert->error)
+    {
+        const QString msg = QString::fromStdString(alert->message());
+        LogMsg(tr("Failed to load torrent. Reason: \"%1\"").arg(msg), Log::WARNING);
+        emit loadTorrentFailed(msg);
 
-    if (const AddTorrentAlertHandler handleAlert = m_addTorrentAlertHandlers.takeFirst())
-        handleAlert(alert);
+        const lt::add_torrent_params &params = alert->params;
+        const bool hasMetadata = (params.ti && params.ti->is_valid());
+
+#ifdef QBT_USES_LIBTORRENT2
+        const InfoHash infoHash {(hasMetadata ? params.ti->info_hashes() : params.info_hashes)};
+        if (infoHash.isHybrid())
+            m_hybridTorrentsByAltID.remove(TorrentID::fromSHA1Hash(infoHash.v1()));
+#else
+        const InfoHash infoHash {(hasMetadata ? params.ti->info_hash() : params.info_hash)};
+#endif
+        if (const auto loadingTorrentsIter = m_loadingTorrents.find(TorrentID::fromInfoHash(infoHash))
+                ; loadingTorrentsIter != m_loadingTorrents.end())
+        {
+            const AddTorrentError::Kind errorKind = (alert->error == lt::errors::duplicate_torrent)
+                    ? AddTorrentError::DuplicateTorrent : AddTorrentError::Other;
+            emit addTorrentFailed(infoHash, {errorKind, msg});
+            m_loadingTorrents.erase(loadingTorrentsIter);
+        }
+        else if (const auto downloadedMetadataIter = m_downloadedMetadata.find(TorrentID::fromInfoHash(infoHash))
+                 ; downloadedMetadataIter != m_downloadedMetadata.end())
+        {
+            m_downloadedMetadata.erase(downloadedMetadataIter);
+            if (infoHash.isHybrid())
+            {
+                // index hybrid magnet links by both v1 and v2 info hashes
+                const auto altID = TorrentID::fromSHA1Hash(infoHash.v1());
+                m_downloadedMetadata.remove(altID);
+            }
+        }
+
+        return;
+    }
+
+#ifdef QBT_USES_LIBTORRENT2
+    const InfoHash infoHash {alert->handle.info_hashes()};
+#else
+    const InfoHash infoHash {alert->handle.info_hash()};
+#endif
+    const auto torrentID = TorrentID::fromInfoHash(infoHash);
+
+    if (const auto loadingTorrentsIter = m_loadingTorrents.find(torrentID)
+            ; loadingTorrentsIter != m_loadingTorrents.end())
+    {
+        const LoadTorrentParams params = loadingTorrentsIter.value();
+        m_loadingTorrents.erase(loadingTorrentsIter);
+
+        Torrent *torrent = createTorrent(alert->handle, params);
+        m_loadedTorrents.append(torrent);
+    }
+    else if (const auto downloadedMetadataIter = m_downloadedMetadata.find(torrentID)
+            ; downloadedMetadataIter != m_downloadedMetadata.end())
+    {
+        downloadedMetadataIter.value() = alert->handle;
+        if (infoHash.isHybrid())
+        {
+            // index hybrid magnet links by both v1 and v2 info hashes
+            const auto altID = TorrentID::fromSHA1Hash(infoHash.v1());
+            m_downloadedMetadata[altID] = alert->handle;
+        }
+    }
 }
 
-void SessionImpl::handleAlert(lt::alert *alert)
+void SessionImpl::handleAlert(const lt::alert *alert)
 {
     try
     {
@@ -5778,41 +5774,20 @@ void SessionImpl::handleAlert(lt::alert *alert)
         {
 #ifdef QBT_USES_LIBTORRENT2
         case lt::file_prio_alert::alert_type:
-            handleFilePrioAlert(static_cast<const lt::file_prio_alert *>(alert));
-            break;
 #endif
         case lt::file_renamed_alert::alert_type:
-            handleFileRenamedAlert(static_cast<const lt::file_renamed_alert *>(alert));
-            break;
         case lt::file_rename_failed_alert::alert_type:
-            handleFileRenameFailedAlert(static_cast<const lt::file_rename_failed_alert *>(alert));
-            break;
         case lt::file_completed_alert::alert_type:
-            handleFileCompletedAlert(static_cast<const lt::file_completed_alert *>(alert));
-            break;
-        case lt::file_error_alert::alert_type:
-            handleFileErrorAlert(static_cast<const lt::file_error_alert *>(alert));
-            break;
         case lt::torrent_finished_alert::alert_type:
-            handleTorrentFinishedAlert(static_cast<const lt::torrent_finished_alert *>(alert));
-            break;
         case lt::save_resume_data_alert::alert_type:
-            handleSaveResumeDataAlert(static_cast<lt::save_resume_data_alert *>(alert));
-            break;
         case lt::save_resume_data_failed_alert::alert_type:
-            handleSaveResumeDataFailedAlert(static_cast<const lt::save_resume_data_failed_alert *>(alert));
-            break;
-        case lt::metadata_received_alert::alert_type:
-            handleMetadataReceivedAlert(static_cast<const lt::metadata_received_alert *>(alert));
-            break;
+        case lt::torrent_paused_alert::alert_type:
+        case lt::torrent_resumed_alert::alert_type:
         case lt::fastresume_rejected_alert::alert_type:
-            handleFastResumeRejectedAlert(static_cast<const lt::fastresume_rejected_alert *>(alert));
-            break;
         case lt::torrent_checked_alert::alert_type:
-            handleTorrentCheckedAlert(static_cast<const lt::torrent_checked_alert *>(alert));
-            break;
+        case lt::metadata_received_alert::alert_type:
         case lt::performance_alert::alert_type:
-            handlePerformanceAlert(static_cast<const lt::performance_alert *>(alert));
+            dispatchTorrentAlert(static_cast<const lt::torrent_alert *>(alert));
             break;
         case lt::state_update_alert::alert_type:
             handleStateUpdateAlert(static_cast<const lt::state_update_alert *>(alert));
@@ -5828,6 +5803,9 @@ void SessionImpl::handleAlert(lt::alert *alert)
         case lt::tracker_reply_alert::alert_type:
         case lt::tracker_warning_alert::alert_type:
             handleTrackerAlert(static_cast<const lt::tracker_alert *>(alert));
+            break;
+        case lt::file_error_alert::alert_type:
+            handleFileErrorAlert(static_cast<const lt::file_error_alert *>(alert));
             break;
         case lt::add_torrent_alert::alert_type:
             handleAddTorrentAlert(static_cast<const lt::add_torrent_alert *>(alert));
@@ -5896,12 +5874,63 @@ void SessionImpl::handleAlert(lt::alert *alert)
     }
 }
 
-TorrentImpl *SessionImpl::createTorrent(const lt::torrent_handle &nativeHandle, LoadTorrentParams params)
+void SessionImpl::dispatchTorrentAlert(const lt::torrent_alert *alert)
 {
-    auto *const torrent = new TorrentImpl(this, nativeHandle, std::move(params));
+    // The torrent can be deleted between the time the resume data was requested and
+    // the time we received the appropriate alert. We have to decrease `m_numResumeData` anyway,
+    // so we do this before checking for an existing torrent.
+    if ((alert->type() == lt::save_resume_data_alert::alert_type)
+            || (alert->type() == lt::save_resume_data_failed_alert::alert_type))
+    {
+        --m_numResumeData;
+    }
+
+    const TorrentID torrentID {alert->handle.info_hash()};
+    TorrentImpl *torrent = m_torrents.value(torrentID);
+#ifdef QBT_USES_LIBTORRENT2
+    if (!torrent && (alert->type() == lt::metadata_received_alert::alert_type))
+    {
+        const InfoHash infoHash {alert->handle.info_hashes()};
+        if (infoHash.isHybrid())
+            torrent = m_torrents.value(TorrentID::fromSHA1Hash(infoHash.v1()));
+    }
+#endif
+
+    if (torrent)
+    {
+        torrent->handleAlert(alert);
+        return;
+    }
+
+    switch (alert->type())
+    {
+    case lt::metadata_received_alert::alert_type:
+        handleMetadataReceivedAlert(static_cast<const lt::metadata_received_alert *>(alert));
+        break;
+    }
+}
+
+TorrentImpl *SessionImpl::createTorrent(const lt::torrent_handle &nativeHandle, const LoadTorrentParams &params)
+{
+    auto *const torrent = new TorrentImpl(this, m_nativeSession, nativeHandle, params);
     m_torrents.insert(torrent->id(), torrent);
     if (const InfoHash infoHash = torrent->infoHash(); infoHash.isHybrid())
         m_hybridTorrentsByAltID.insert(TorrentID::fromSHA1Hash(infoHash.v1()), torrent);
+
+    if (isRestored())
+    {
+        if (params.addToQueueTop)
+            nativeHandle.queue_position_top();
+
+        torrent->requestResumeData(lt::torrent_handle::save_info_dict);
+
+        // The following is useless for newly added magnet
+        if (torrent->hasMetadata())
+        {
+            if (!torrentExportDirectory().isEmpty())
+                exportTorrentFile(torrent, torrentExportDirectory());
+        }
+    }
 
     if (((torrent->ratioLimit() >= 0) || (torrent->seedingTimeLimit() >= 0))
         && !m_seedingLimitTimer->isActive())
@@ -5909,27 +5938,21 @@ TorrentImpl *SessionImpl::createTorrent(const lt::torrent_handle &nativeHandle, 
         m_seedingLimitTimer->start();
     }
 
+    if (!isRestored())
+    {
+        LogMsg(tr("Restored torrent. Torrent: \"%1\"").arg(torrent->name()));
+    }
+    else
+    {
+        LogMsg(tr("Added new torrent. Torrent: \"%1\"").arg(torrent->name()));
+        emit torrentAdded(torrent);
+    }
+
     // Torrent could have error just after adding to libtorrent
     if (torrent->hasError())
         LogMsg(tr("Torrent errored. Torrent: \"%1\". Error: \"%2\"").arg(torrent->name(), torrent->error()), Log::WARNING);
 
     return torrent;
-}
-
-TorrentImpl *SessionImpl::getTorrent(const lt::torrent_handle &nativeHandle) const
-{
-    return m_torrents.value(getInfoHash(nativeHandle).toTorrentID());
-}
-
-QList<TorrentImpl *> SessionImpl::getQueuedTorrentsByID(const QList<TorrentID> &torrentIDs) const
-{
-    auto torrents = torrentIDs
-            | std::views::transform([this](const TorrentID &torrentID) { return m_torrents.value(torrentID); })
-            | std::views::filter([](const TorrentImpl *torrent) { return torrent && (torrent->queuePosition() >= 0); });
-
-    QList<TorrentImpl *> queuedTorrents = {torrents.begin(), torrents.end()};
-    std::ranges::sort(queuedTorrents, std::less<>(), &TorrentImpl::queuePosition);
-    return queuedTorrents;
 }
 
 void SessionImpl::handleTorrentRemovedAlert(const lt::torrent_removed_alert */*alert*/)
@@ -5941,19 +5964,34 @@ void SessionImpl::handleTorrentRemovedAlert(const lt::torrent_removed_alert */*a
 
 void SessionImpl::handleTorrentDeletedAlert(const lt::torrent_deleted_alert *alert)
 {
-    handleRemovedTorrent(getInfoHash(*alert).toTorrentID());
+#ifdef QBT_USES_LIBTORRENT2
+    const auto torrentID = TorrentID::fromInfoHash(alert->info_hashes);
+#else
+    const auto torrentID = TorrentID::fromInfoHash(alert->info_hash);
+#endif
+    handleRemovedTorrent(torrentID);
 }
 
 void SessionImpl::handleTorrentDeleteFailedAlert(const lt::torrent_delete_failed_alert *alert)
 {
-    const TorrentID torrentID = getInfoHash(*alert).toTorrentID();
+#ifdef QBT_USES_LIBTORRENT2
+    const auto torrentID = TorrentID::fromInfoHash(alert->info_hashes);
+#else
+    const auto torrentID = TorrentID::fromInfoHash(alert->info_hash);
+#endif
     const auto errorMessage = alert->error ? Utils::String::fromLocal8Bit(alert->error.message()) : QString();
     handleRemovedTorrent(torrentID, errorMessage);
 }
 
 void SessionImpl::handleTorrentNeedCertAlert(const lt::torrent_need_cert_alert *alert)
 {
-    const TorrentID torrentID = getInfoHash(alert->handle).toTorrentID();
+#ifdef QBT_USES_LIBTORRENT2
+    const InfoHash infoHash {alert->handle.info_hashes()};
+#else
+    const InfoHash infoHash {alert->handle.info_hash()};
+#endif
+    const auto torrentID = TorrentID::fromInfoHash(infoHash);
+
     TorrentImpl *const torrent = m_torrents.value(torrentID);
     if (!torrent) [[unlikely]]
         return;
@@ -5967,33 +6005,20 @@ void SessionImpl::handleTorrentNeedCertAlert(const lt::torrent_need_cert_alert *
 
 void SessionImpl::handleMetadataReceivedAlert(const lt::metadata_received_alert *alert)
 {
-    TorrentImpl *torrent = getTorrent(alert->handle);
-#ifdef QBT_USES_LIBTORRENT2
-    if (!torrent && (alert->type() == lt::metadata_received_alert::alert_type))
-    {
-        const InfoHash infoHash = getInfoHash(alert->handle);
-        if (infoHash.isHybrid())
-            torrent = m_torrents.value(TorrentID::fromSHA1Hash(infoHash.v1()));
-    }
-#endif
-
-    if (torrent)
-        return torrent->handleMetadataReceived();
-
-    const InfoHash infoHash = getInfoHash(alert->handle);
-    const TorrentID torrentID = infoHash.toTorrentID();
+    const TorrentID torrentID {alert->handle.info_hash()};
 
     bool found = false;
-    if (const auto iter = m_downloadedMetadata.constFind(torrentID); iter != m_downloadedMetadata.cend())
+    if (const auto iter = m_downloadedMetadata.find(torrentID); iter != m_downloadedMetadata.end())
     {
         found = true;
         m_downloadedMetadata.erase(iter);
     }
 #ifdef QBT_USES_LIBTORRENT2
+    const InfoHash infoHash {alert->handle.info_hashes()};
     if (infoHash.isHybrid())
     {
         const auto altID = TorrentID::fromSHA1Hash(infoHash.v1());
-        if (const auto iter = m_downloadedMetadata.constFind(altID); iter != m_downloadedMetadata.cend())
+        if (const auto iter = m_downloadedMetadata.find(altID); iter != m_downloadedMetadata.end())
         {
             found = true;
             m_downloadedMetadata.erase(iter);
@@ -6011,11 +6036,11 @@ void SessionImpl::handleMetadataReceivedAlert(const lt::metadata_received_alert 
 
 void SessionImpl::handleFileErrorAlert(const lt::file_error_alert *alert)
 {
-    TorrentImpl *const torrent = getTorrent(alert->handle);
-    if (!torrent) [[unlikely]]
+    TorrentImpl *const torrent = m_torrents.value(alert->handle.info_hash());
+    if (!torrent)
         return;
 
-    torrent->handleFileError({.error = alert->error, .operation = alert->op});
+    torrent->handleAlert(alert);
 
     const TorrentID id = torrent->id();
     if (!m_recentErroredTorrents.contains(id))
@@ -6082,7 +6107,7 @@ void SessionImpl::handlePeerBanAlert(const lt::peer_ban_alert *alert)
 
 void SessionImpl::handleUrlSeedAlert(const lt::url_seed_alert *alert)
 {
-    const TorrentImpl *torrent = getTorrent(alert->handle);
+    const TorrentImpl *torrent = m_torrents.value(alert->handle.info_hash());
     if (!torrent)
         return;
 
@@ -6255,14 +6280,20 @@ void SessionImpl::handleStorageMovedAlert(const lt::storage_moved_alert *alert)
 {
     Q_ASSERT(!m_moveStorageQueue.isEmpty());
 
-    const MoveStorageJob &currentJob = m_moveStorageQueue.constFirst();
+    const MoveStorageJob &currentJob = m_moveStorageQueue.first();
     Q_ASSERT(currentJob.torrentHandle == alert->handle);
 
     const Path newPath {QString::fromUtf8(alert->storage_path())};
     Q_ASSERT(newPath == currentJob.path);
 
-    TorrentImpl *torrent = getTorrent(currentJob.torrentHandle);
-    const QString torrentName = (torrent ? torrent->name() : getInfoHash(currentJob.torrentHandle).toTorrentID().toString());
+#ifdef QBT_USES_LIBTORRENT2
+    const auto id = TorrentID::fromInfoHash(currentJob.torrentHandle.info_hashes());
+#else
+    const auto id = TorrentID::fromInfoHash(currentJob.torrentHandle.info_hash());
+#endif
+
+    TorrentImpl *torrent = m_torrents.value(id);
+    const QString torrentName = (torrent ? torrent->name() : id.toString());
     LogMsg(tr("Moved torrent successfully. Torrent: \"%1\". Destination: \"%2\"").arg(torrentName, newPath.toString()));
 
     handleMoveTorrentStorageJobFinished(newPath);
@@ -6272,11 +6303,17 @@ void SessionImpl::handleStorageMovedFailedAlert(const lt::storage_moved_failed_a
 {
     Q_ASSERT(!m_moveStorageQueue.isEmpty());
 
-    const MoveStorageJob &currentJob = m_moveStorageQueue.constFirst();
+    const MoveStorageJob &currentJob = m_moveStorageQueue.first();
     Q_ASSERT(currentJob.torrentHandle == alert->handle);
 
-    TorrentImpl *torrent = getTorrent(currentJob.torrentHandle);
-    const QString torrentName = (torrent ? torrent->name() : getInfoHash(currentJob.torrentHandle).toTorrentID().toString());
+#ifdef QBT_USES_LIBTORRENT2
+    const auto id = TorrentID::fromInfoHash(currentJob.torrentHandle.info_hashes());
+#else
+    const auto id = TorrentID::fromInfoHash(currentJob.torrentHandle.info_hash());
+#endif
+
+    TorrentImpl *torrent = m_torrents.value(id);
+    const QString torrentName = (torrent ? torrent->name() : id.toString());
     const Path currentLocation = (torrent ? torrent->actualStorageLocation()
             : Path(alert->handle.status(lt::torrent_handle::query_save_path).save_path));
     const QString errorMessage = QString::fromStdString(alert->message());
@@ -6293,7 +6330,12 @@ void SessionImpl::handleStateUpdateAlert(const lt::state_update_alert *alert)
 
     for (const lt::torrent_status &status : alert->status)
     {
-        TorrentImpl *const torrent = getTorrent(status.handle);
+#ifdef QBT_USES_LIBTORRENT2
+        const auto id = TorrentID::fromInfoHash(status.info_hashes);
+#else
+        const auto id = TorrentID::fromInfoHash(status.info_hash);
+#endif
+        TorrentImpl *const torrent = m_torrents.value(id);
         if (!torrent)
             continue;
 
@@ -6337,7 +6379,7 @@ void SessionImpl::handleI2PAlert(const lt::i2p_alert *alert) const
 
 void SessionImpl::handleTrackerAlert(const lt::tracker_alert *alert)
 {
-    TorrentImpl *torrent = getTorrent(alert->handle);
+    TorrentImpl *torrent = m_torrents.value(alert->handle.info_hash());
     if (!torrent)
         return;
 
@@ -6363,9 +6405,8 @@ void SessionImpl::handleTrackerAlert(const lt::tracker_alert *alert)
 #ifdef QBT_USES_LIBTORRENT2
 void SessionImpl::handleTorrentConflictAlert(const lt::torrent_conflict_alert *alert)
 {
-    const InfoHash infoHash = getInfoHash(*alert->metadata);
-    const auto torrentIDv1 = TorrentID::fromSHA1Hash(infoHash.v1());
-    const auto torrentIDv2 = TorrentID::fromSHA256Hash(infoHash.v2());
+    const auto torrentIDv1 = TorrentID::fromSHA1Hash(alert->metadata->info_hashes().v1);
+    const auto torrentIDv2 = TorrentID::fromSHA256Hash(alert->metadata->info_hashes().v2);
     TorrentImpl *torrent1 = m_torrents.value(torrentIDv1);
     TorrentImpl *torrent2 = m_torrents.value(torrentIDv2);
     if (torrent2)
@@ -6407,105 +6448,7 @@ void SessionImpl::handleTorrentConflictAlert(const lt::torrent_conflict_alert *a
     if (!torrent1 || !torrent2)
         emit metadataDownloaded(TorrentInfo(*alert->metadata));
 }
-
-void SessionImpl::handleFilePrioAlert(const lt::file_prio_alert *alert)
-{
-    if (TorrentImpl *torrent = getTorrent(alert->handle)) [[likely]]
-        torrent->deferredRequestResumeData();
-}
 #endif
-
-void SessionImpl::handleTorrentCheckedAlert(const lt::torrent_checked_alert *alert)
-{
-    if (TorrentImpl *torrent = getTorrent(alert->handle)) [[likely]]
-        torrent->handleTorrentChecked();
-}
-
-void SessionImpl::handleTorrentFinishedAlert([[maybe_unused]] const lt::torrent_finished_alert *alert)
-{
-    if (TorrentImpl *torrent = getTorrent(alert->handle)) [[likely]]
-        torrent->handleTorrentFinished();
-}
-
-void SessionImpl::handleSaveResumeDataAlert(lt::save_resume_data_alert *alert)
-{
-    // The torrent can be deleted between the time the resume data was requested and
-    // the time we received the appropriate alert. We have to decrease `m_numResumeData` anyway,
-    // so we do this before checking for an existing torrent.
-    --m_numResumeData;
-
-    if (TorrentImpl *torrent = getTorrent(alert->handle)) [[likely]]
-        torrent->handleSaveResumeData(std::move(alert->params));
-}
-
-void SessionImpl::handleSaveResumeDataFailedAlert(const lt::save_resume_data_failed_alert *alert)
-{
-    // The torrent can be deleted between the time the resume data was requested and
-    // the time we received the appropriate alert. We have to decrease `m_numResumeData` anyway,
-    // so we do this before checking for an existing torrent.
-    --m_numResumeData;
-
-    TorrentImpl *torrent = getTorrent(alert->handle);
-    if (!torrent) [[unlikely]]
-        return;
-
-    if (alert->error != lt::errors::resume_data_not_modified)
-    {
-        LogMsg(tr("Generate resume data failed. Torrent: \"%1\". Reason: \"%2\"")
-                .arg(torrent->name(), Utils::String::fromLocal8Bit(alert->error.message())), Log::CRITICAL);
-    }
-}
-
-void SessionImpl::handleFastResumeRejectedAlert(const lt::fastresume_rejected_alert *alert)
-{
-    TorrentImpl *torrent = getTorrent(alert->handle);
-    if (!torrent) [[unlikely]]
-        return;
-
-    torrent->handleFastResumeRejected();
-    LogMsg(tr("Failed to restore torrent. Files were probably moved or storage isn't accessible. Torrent: \"%1\". Reason: \"%2\"")
-            .arg(torrent->name(), QString::fromStdString(alert->message())), Log::WARNING);
-}
-
-void SessionImpl::handleFileRenamedAlert(const lt::file_renamed_alert *alert)
-{
-    TorrentImpl *torrent = getTorrent(alert->handle);
-    if (!torrent) [[unlikely]]
-        return;
-
-    const Path newFilePath {QString::fromUtf8(alert->new_name())};
-#ifdef QBT_USES_LIBTORRENT2
-    const Path oldFilePath {QString::fromUtf8(alert->old_name())};
-#else
-    const Path oldFilePath;
-#endif
-    torrent->handleFileRenamed(alert->index, newFilePath, oldFilePath);
-}
-
-void SessionImpl::handleFileRenameFailedAlert(const lt::file_rename_failed_alert *alert)
-{
-    TorrentImpl *torrent = getTorrent(alert->handle);
-    if (!torrent) [[unlikely]]
-        return;
-
-    torrent->handleFileRenameFailed(alert->index);
-
-    LogMsg(tr("File rename failed. Torrent: \"%1\", file: \"%2\", reason: \"%3\"")
-            .arg(torrent->name(), torrent->filePath(torrent->fileIndexFromNative(alert->index)).toString()
-                    , Utils::String::fromLocal8Bit(alert->error.message())), Log::WARNING);
-}
-
-void SessionImpl::handleFileCompletedAlert(const lt::file_completed_alert *alert)
-{
-    if (TorrentImpl *torrent = getTorrent(alert->handle)) [[likely]]
-        torrent->handleFileCompleted(alert->index);
-}
-
-void SessionImpl::handlePerformanceAlert(const lt::performance_alert *alert) const
-{
-    LogMsg((tr("Performance alert: %1. More info: %2").arg(QString::fromStdString(alert->message())
-            , u"https://libtorrent.org/reference-Alerts.html#enum-performance-warning-t"_s)), Log::INFO);
-}
 
 void SessionImpl::saveStatistics() const
 {
@@ -6574,8 +6517,8 @@ void SessionImpl::updateTrackerEntryStatuses(lt::torrent_handle torrentHandle)
 
 void SessionImpl::handleRemovedTorrent(const TorrentID &torrentID, const QString &partfileRemoveError)
 {
-    const auto removingTorrentDataIter = m_removingTorrents.constFind(torrentID);
-    if (removingTorrentDataIter == m_removingTorrents.cend())
+    const auto removingTorrentDataIter = m_removingTorrents.find(torrentID);
+    if (removingTorrentDataIter == m_removingTorrents.end())
         return;
 
     if (!partfileRemoveError.isEmpty())
