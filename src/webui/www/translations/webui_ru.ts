@@ -80,7 +80,7 @@
     </message>
     <message>
         <source>Select .torrent files</source>
-        <translation>Выбрать торрент-файлы</translation>
+        <translation>Выбрать .torrent-файлы</translation>
     </message>
     <message>
         <source>Torrent options</source>
@@ -309,7 +309,7 @@
     </message>
     <message>
         <source>Free space: %1</source>
-        <translation>Свободное место: %1</translation>
+        <translation>Свободно: %1</translation>
     </message>
     <message>
         <source>Torrent inactivity timer must be greater than 0.</source>
@@ -693,10 +693,6 @@
     <message>
         <source>Stop All</source>
         <translation>Остановить все</translation>
-    </message>
-    <message>
-        <source>Torrent Creator</source>
-        <translation>Создание торрента</translation>
     </message>
 </context>
 <context>
@@ -1172,6 +1168,10 @@
         <translation>При добавлении торрента</translation>
     </message>
     <message>
+        <source>Info: The password is saved unencrypted</source>
+        <translation>Примечание: Пароль будет сохранён в нешифрованном виде</translation>
+    </message>
+    <message>
         <source>μTP-TCP mixed mode algorithm:</source>
         <translation>Алгоритм смешанного режима μTP-TCP:</translation>
     </message>
@@ -1270,6 +1270,10 @@
     <message>
         <source>Asynchronous I/O threads:</source>
         <translation>Потоки асинхронного ввода-вывода:</translation>
+    </message>
+    <message>
+        <source>s</source>
+        <translation>с</translation>
     </message>
     <message>
         <source>Send buffer watermark:</source>
@@ -2038,22 +2042,6 @@ Use ';' to split multiple entries. Can use wildcard '*'.</source>
     <message>
         <source>Log Files</source>
         <translation>Файлы журнала</translation>
-    </message>
-    <message>
-        <source>Enable optimized table rendering (experimental)</source>
-        <translation>Оптимизировать отрисовку таблиц (экспериментально)</translation>
-    </message>
-    <message>
-        <source>Note: The password is saved unencrypted</source>
-        <translation>Примечание: Пароль сохраняется в нешифрованном виде</translation>
-    </message>
-    <message>
-        <source>Internal hostname resolver cache expiry interval</source>
-        <translation>Период истечения срока кэша внутреннего преобразователя имён хостов</translation>
-    </message>
-    <message>
-        <source>sec</source>
-        <translation>с</translation>
     </message>
 </context>
 <context>
@@ -4042,14 +4030,6 @@ Use ';' to split multiple entries. Can use wildcard '*'.</source>
         <source>URL cannot be empty</source>
         <translation>URL-адрес не может быть пустым</translation>
     </message>
-    <message>
-        <source>Open link</source>
-        <translation>Открыть ссылку</translation>
-    </message>
-    <message>
-        <source>Author: </source>
-        <translation>Автор: </translation>
-    </message>
 </context>
 <context>
     <name>AutomatedRssDownloader</name>
@@ -4215,7 +4195,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.</source>
     </message>
     <message>
         <source>Season number is a mandatory non-zero value</source>
-        <translation>Номер сезона должен быть ненулевым значением</translation>
+        <translation>Номер сезона должен иметь ненулевое значение</translation>
     </message>
     <message>
         <source>Never</source>
@@ -4604,203 +4584,6 @@ Supports the formats: S01E01, 1x1, 2017.12.31 and 31.12.2017 (Date formats also 
     <message>
         <source>Invalid Username or Password.</source>
         <translation>Неверное имя пользователя или пароль.</translation>
-    </message>
-</context>
-<context>
-    <name>TorrentCreator</name>
-    <message>
-        <source>Private</source>
-        <translation>Частный</translation>
-    </message>
-    <message>
-        <source>Source</source>
-        <translation>Источник</translation>
-    </message>
-    <message>
-        <source>Queued</source>
-        <translation>В очереди</translation>
-    </message>
-    <message>
-        <source>Unable to create torrent.</source>
-        <translation>Невозможно создать торрент.</translation>
-    </message>
-    <message>
-        <source>Private
-                torrent (Won't distribute on DHT network)</source>
-        <translation>Частный
-                торрент (не раздаётся по децентрализованной сети DHT)</translation>
-    </message>
-    <message>
-        <source>Unable to export torrent file</source>
-        <translation>Не удалось экспортировать торрент-файл</translation>
-    </message>
-    <message>
-        <source>Create New Torrent</source>
-        <translation>Создать новый торрент</translation>
-    </message>
-    <message>
-        <source>Comments:</source>
-        <translation>Комментарии:</translation>
-    </message>
-    <message>
-        <source>Download Torrent</source>
-        <translation>Загрузить торрент</translation>
-    </message>
-    <message>
-        <source>Status Icon</source>
-        <translation>Значок состояния</translation>
-    </message>
-    <message>
-        <source>Web seed URLs:</source>
-        <translation>Адреса веб-сидов:</translation>
-    </message>
-    <message>
-        <source>Failed</source>
-        <translation>Не удалось</translation>
-    </message>
-    <message>
-        <source>Comment</source>
-        <translation>Комментарий</translation>
-    </message>
-    <message>
-        <source>Finished</source>
-        <translation>Завершён</translation>
-    </message>
-    <message>
-        <source>Settings</source>
-        <translation>Настройки</translation>
-    </message>
-    <message>
-        <source>Error Message</source>
-        <translation>Сообщение с ошибкой</translation>
-    </message>
-    <message>
-        <source>Status</source>
-        <translation>Состояние</translation>
-    </message>
-    <message>
-        <source>Align to piece boundary for files larger
-                than:</source>
-        <translation>Выравнивать по размеру частей файлы больше
-                чем:</translation>
-    </message>
-    <message>
-        <source>Select file/folder to share:</source>
-        <translation>Выберите файл или папку для раздачи:</translation>
-    </message>
-    <message>
-        <source>Piece Size</source>
-        <translation>Размер части</translation>
-    </message>
-    <message>
-        <source>Progress</source>
-        <translation>Прогресс</translation>
-    </message>
-    <message>
-        <source>Completed On</source>
-        <translation>Завершён</translation>
-    </message>
-    <message>
-        <source>Hybrid</source>
-        <translation>Гибрид</translation>
-    </message>
-    <message>
-        <source>Unable to load torrent creation tasks</source>
-        <translation>Не удаётся загрузить задачи создания торрента</translation>
-    </message>
-    <message>
-        <source>Optimize
-                    alignment</source>
-        <translation>Оптимизировать
-                    выравнивание</translation>
-    </message>
-    <message>
-        <source>N/A</source>
-        <translation>Н/Д</translation>
-    </message>
-    <message>
-        <source>Tracker URLs:</source>
-        <translation>Адреса трекеров:</translation>
-    </message>
-    <message>
-        <source>Are you sure you want to delete selected tasks?</source>
-        <translation>Уверены, что хотите удалить выбранные задачи?</translation>
-    </message>
-    <message>
-        <source>Path:</source>
-        <translation>Путь:</translation>
-    </message>
-    <message>
-        <source>Create Torrent</source>
-        <translation>Создать торрент</translation>
-    </message>
-    <message>
-        <source>Auto</source>
-        <translation>Авто</translation>
-    </message>
-    <message>
-        <source>Started On</source>
-        <translation>Дата запуска</translation>
-    </message>
-    <message>
-        <source>Web Seeds</source>
-        <translation>Веб-сиды</translation>
-    </message>
-    <message>
-        <source>Start
-                seeding
-                immediately</source>
-        <translation>Начать
-                раздачу
-                сразу</translation>
-    </message>
-    <message>
-        <source>Format</source>
-        <translation>Формат</translation>
-    </message>
-    <message>
-        <source>Torrent format:</source>
-        <translation>Формат торрента:</translation>
-    </message>
-    <message>
-        <source>Source Path</source>
-        <translation>Путь источника</translation>
-    </message>
-    <message>
-        <source>Added On</source>
-        <translation>Добавлен</translation>
-    </message>
-    <message>
-        <source>Running</source>
-        <translation>Запущен</translation>
-    </message>
-    <message>
-        <source>Torrent Creator</source>
-        <translation>Создание торрента</translation>
-    </message>
-    <message>
-        <source>Source:</source>
-        <translation>Источник:</translation>
-    </message>
-    <message>
-        <source>Trackers</source>
-        <translation>Трекеры</translation>
-    </message>
-    <message>
-        <source>Piece size:</source>
-        <translation>Размер части:</translation>
-    </message>
-    <message>
-        <source>Fields</source>
-        <translation>Поля</translation>
-    </message>
-    <message>
-        <source>Remove Task</source>
-        <translation>Удалить задачу</translation>
-    </message>
-    <message>
-        <source>Export Torrent</source>
-        <translation>Экспорт торрента</translation>
     </message>
 </context>
 </TS>

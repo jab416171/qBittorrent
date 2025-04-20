@@ -433,7 +433,7 @@
     </message>
     <message>
         <source>List of web seeds to add (one per line):</source>
-        <translation>Lista över webbdistributioner att lägga till (en per rad):</translation>
+        <translation>Lista över webbdistributioner att lägga till (ett per rad):</translation>
     </message>
     <message>
         <source>Unable to start torrents.</source>
@@ -693,10 +693,6 @@
     <message>
         <source>Stop All</source>
         <translation>Stoppa alla</translation>
-    </message>
-    <message>
-        <source>Torrent Creator</source>
-        <translation>Torrentskapare</translation>
     </message>
 </context>
 <context>
@@ -1172,6 +1168,10 @@
         <translation>När en torrent läggs till</translation>
     </message>
     <message>
+        <source>Info: The password is saved unencrypted</source>
+        <translation>Info: Lösenordet sparas okrypterat</translation>
+    </message>
+    <message>
         <source>μTP-TCP mixed mode algorithm:</source>
         <translation>µTP-TCP blandad lägesalgoritm:</translation>
     </message>
@@ -1270,6 +1270,10 @@
     <message>
         <source>Asynchronous I/O threads:</source>
         <translation>Asynkrona in/ut-trådar:</translation>
+    </message>
+    <message>
+        <source>s</source>
+        <translation>s</translation>
     </message>
     <message>
         <source>Send buffer watermark:</source>
@@ -1909,7 +1913,7 @@ Använd ";" för att dela upp i flera poster. Du kan använda jokertecknet "*".<
     </message>
     <message>
         <source>The announce port must be between 0 and 65535.</source>
-        <translation>Annonseringsporten måste vara mellan 0 och 65535.</translation>
+        <translation>Annonersringsporten måste vara mellan 0 och 65535.</translation>
     </message>
     <message>
         <source>Light</source>
@@ -1985,7 +1989,7 @@ Använd ";" för att dela upp i flera poster. Du kan använda jokertecknet "*".<
     </message>
     <message>
         <source>List of alternative WebUI</source>
-        <translation>Lista över alternativa WebUI</translation>
+        <translation>Lista över alternativa webbanvändargränssnitt</translation>
     </message>
     <message>
         <source>Run on torrent added:</source>
@@ -2009,11 +2013,11 @@ Använd ";" för att dela upp i flera poster. Du kan använda jokertecknet "*".<
     </message>
     <message>
         <source>Custom WebUI settings</source>
-        <translation>Anpassade webbanvändargränssnitt-inställningar</translation>
+        <translation>Anpassade inställningar för webbanvändargränssnittet</translation>
     </message>
     <message>
         <source>Following settings are WebUI only</source>
-        <translation>Följande inställningar är endast för webbanvändargränssittet</translation>
+        <translation>Följande inställningar är endast för webbanvändargränssnittet</translation>
     </message>
     <message>
         <source>Simple pread/pwrite</source>
@@ -2038,22 +2042,6 @@ Använd ";" för att dela upp i flera poster. Du kan använda jokertecknet "*".<
     <message>
         <source>Log Files</source>
         <translation>Loggfiler</translation>
-    </message>
-    <message>
-        <source>Enable optimized table rendering (experimental)</source>
-        <translation>Aktivera optimerad rendering av tabeller (experimentell)</translation>
-    </message>
-    <message>
-        <source>Note: The password is saved unencrypted</source>
-        <translation>Observera: Lösenordet sparas okrypterat</translation>
-    </message>
-    <message>
-        <source>Internal hostname resolver cache expiry interval</source>
-        <translation>Utgångsintervall för cache för intern värdnamnsresolver</translation>
-    </message>
-    <message>
-        <source>sec</source>
-        <translation>sek</translation>
     </message>
 </context>
 <context>
@@ -4042,14 +4030,6 @@ Använd ";" för att dela upp i flera poster. Du kan använda jokertecknet "*".<
         <source>URL cannot be empty</source>
         <translation>URL får inte vara tom</translation>
     </message>
-    <message>
-        <source>Open link</source>
-        <translation>Öppna länk</translation>
-    </message>
-    <message>
-        <source>Author: </source>
-        <translation>Upphovsman: </translation>
-    </message>
 </context>
 <context>
     <name>AutomatedRssDownloader</name>
@@ -4604,203 +4584,6 @@ Stöder formaten: S01E01, 1x1, 2017.12.31 och 31.12.2017 (datumformatet stöder 
     <message>
         <source>Invalid Username or Password.</source>
         <translation>Felaktigt användarnamn eller lösenord.</translation>
-    </message>
-</context>
-<context>
-    <name>TorrentCreator</name>
-    <message>
-        <source>Private</source>
-        <translation>Privat</translation>
-    </message>
-    <message>
-        <source>Source</source>
-        <translation>Källa</translation>
-    </message>
-    <message>
-        <source>Queued</source>
-        <translation>Köar</translation>
-    </message>
-    <message>
-        <source>Unable to create torrent.</source>
-        <translation>Kunde inte skapa torrent.</translation>
-    </message>
-    <message>
-        <source>Private
-                torrent (Won't distribute on DHT network)</source>
-        <translation>Privat
-                torrent (distribueras inte på DHT-nätverk)</translation>
-    </message>
-    <message>
-        <source>Unable to export torrent file</source>
-        <translation>Det går inte att exportera torrentfil</translation>
-    </message>
-    <message>
-        <source>Create New Torrent</source>
-        <translation>Skapa ny torrent</translation>
-    </message>
-    <message>
-        <source>Comments:</source>
-        <translation>Kommentarer:</translation>
-    </message>
-    <message>
-        <source>Download Torrent</source>
-        <translation>Hämta torrent</translation>
-    </message>
-    <message>
-        <source>Status Icon</source>
-        <translation>Statusikon</translation>
-    </message>
-    <message>
-        <source>Web seed URLs:</source>
-        <translation>URL:er för webbdistribution:</translation>
-    </message>
-    <message>
-        <source>Failed</source>
-        <translation>Misslyckades</translation>
-    </message>
-    <message>
-        <source>Comment</source>
-        <translation>Kommentar</translation>
-    </message>
-    <message>
-        <source>Finished</source>
-        <translation>Färdig</translation>
-    </message>
-    <message>
-        <source>Settings</source>
-        <translation>Inställningar</translation>
-    </message>
-    <message>
-        <source>Error Message</source>
-        <translation>Felmeddelande</translation>
-    </message>
-    <message>
-        <source>Status</source>
-        <translation>Status</translation>
-    </message>
-    <message>
-        <source>Align to piece boundary for files larger
-                than:</source>
-        <translation>Justera till delgränsen för filer som är större
-                än:</translation>
-    </message>
-    <message>
-        <source>Select file/folder to share:</source>
-        <translation>Välj fil/mapp att dela:</translation>
-    </message>
-    <message>
-        <source>Piece Size</source>
-        <translation>Delstorlek</translation>
-    </message>
-    <message>
-        <source>Progress</source>
-        <translation>Förlopp</translation>
-    </message>
-    <message>
-        <source>Completed On</source>
-        <translation>Slutfördes</translation>
-    </message>
-    <message>
-        <source>Hybrid</source>
-        <translation>Hybrid</translation>
-    </message>
-    <message>
-        <source>Unable to load torrent creation tasks</source>
-        <translation>Det går inte att läsa in åtgärder för skapande av torrent</translation>
-    </message>
-    <message>
-        <source>Optimize
-                    alignment</source>
-        <translation>Optimera
-                    justering</translation>
-    </message>
-    <message>
-        <source>N/A</source>
-        <translation>Ingen</translation>
-    </message>
-    <message>
-        <source>Tracker URLs:</source>
-        <translation>URL:er för spårare:</translation>
-    </message>
-    <message>
-        <source>Are you sure you want to delete selected tasks?</source>
-        <translation>Är du säker på att du vill ta bort valda åtgärder?</translation>
-    </message>
-    <message>
-        <source>Path:</source>
-        <translation>Sökväg:</translation>
-    </message>
-    <message>
-        <source>Create Torrent</source>
-        <translation>Skapa torrent</translation>
-    </message>
-    <message>
-        <source>Auto</source>
-        <translation>Automatisk</translation>
-    </message>
-    <message>
-        <source>Started On</source>
-        <translation>Startad</translation>
-    </message>
-    <message>
-        <source>Web Seeds</source>
-        <translation>Webbdistribution</translation>
-    </message>
-    <message>
-        <source>Start
-                seeding
-                immediately</source>
-        <translation>Börja
-                distribuera
-                direkt</translation>
-    </message>
-    <message>
-        <source>Format</source>
-        <translation>Format</translation>
-    </message>
-    <message>
-        <source>Torrent format:</source>
-        <translation>Torrentformat:</translation>
-    </message>
-    <message>
-        <source>Source Path</source>
-        <translation>Källsökväg</translation>
-    </message>
-    <message>
-        <source>Added On</source>
-        <translation>Tillagd</translation>
-    </message>
-    <message>
-        <source>Running</source>
-        <translation>Kör</translation>
-    </message>
-    <message>
-        <source>Torrent Creator</source>
-        <translation>Torrentskapare</translation>
-    </message>
-    <message>
-        <source>Source:</source>
-        <translation>Källa:</translation>
-    </message>
-    <message>
-        <source>Trackers</source>
-        <translation>Spårare</translation>
-    </message>
-    <message>
-        <source>Piece size:</source>
-        <translation>Delstorlek:</translation>
-    </message>
-    <message>
-        <source>Fields</source>
-        <translation>Fält</translation>
-    </message>
-    <message>
-        <source>Remove Task</source>
-        <translation>Ta bort åtgärd</translation>
-    </message>
-    <message>
-        <source>Export Torrent</source>
-        <translation>Exportera torrent</translation>
     </message>
 </context>
 </TS>
